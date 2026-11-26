@@ -8,11 +8,17 @@ Usage:
                                                   # upload every video and preview it
     python capture_video.py --server http://127.0.0.1:8000 --view-seconds 0
                                                   # keep the preview open until Enter
+    python capture_video.py --no-zoom             # record without zoom events
+
+When the recording contains zoom events (F5 or the scenario), a <video>.zoom.json
+sidecar is written next to the video. With --server the sidecar is uploaded too, the
+server applies the zoom (ffmpeg, worker container) and the processed video is previewed.
 """
 import argparse
 import csv
 import sys
 
+import apply_zoom
 import qscript
 
 EXPECTED_COLUMNS = [
@@ -57,10 +63,14 @@ def preview_video(video_url, view_seconds):
                 pass
 
 
-def upload_and_preview(server_url, video_path, company_name, view_seconds):
-    """Upload the video, log its URL and preview it. Never raises."""
+def upload_and_preview(server_url, video_path, company_name, view_seconds, process_timeout=300):
+    """Upload the video (and its zoom sidecar), log the URL and preview it. Never raises.
+
+    If a zoom sidecar exists, the processed (zoomed) video is awaited for up to
+    process_timeout seconds and previewed; 0 skips the wait and previews the original.
+    """
     try:
-        from video_client import UploadVideo
+        from video_client import UploadVideo, WaitForProcessedVideo
 
         video_url = UploadVideo(server_url, video_path, company_name)
     except Exception as exc:
@@ -68,12 +78,23 @@ def upload_and_preview(server_url, video_path, company_name, view_seconds):
         return False
     print("    uploaded: %s" % video_url)
 
+    ok = True
+    preview_url = video_url
+    if apply_zoom.find_sidecar(video_path) and process_timeout > 0:
+        print("    waiting for the zoom processing (up to %d s)..." % process_timeout)
+        try:
+            preview_url = WaitForProcessedVideo(server_url, company_name, timeout=process_timeout)
+            print("    processed: %s" % preview_url)
+        except Exception as exc:
+            ok = False
+            print("    PROCESSING FAILED: %s (previewing the original video)" % exc)
+
     try:
-        preview_video(video_url, view_seconds)
+        preview_video(preview_url, view_seconds)
     except Exception as exc:
         print("    PREVIEW FAILED: %s" % exc)
         return False
-    return True
+    return ok
 
 
 def main():
@@ -88,12 +109,19 @@ def main():
     parser.add_argument("--view-seconds", type=float, default=10.0, metavar="N",
                         help="preview time in seconds; 0 = keep the browser open until Enter "
                              "(default: 10)")
+    parser.add_argument("--no-zoom", action="store_true",
+                        help="do not record zoom events (no .zoom.json sidecar)")
+    parser.add_argument("--process-timeout", type=float, default=300.0, metavar="N",
+                        help="seconds to wait for the server's zoom processing before the preview; "
+                             "0 = preview the original right away (default: 300)")
     args = parser.parse_args()
 
     if args.view_seconds < 0:
         parser.error("--view-seconds must be 0 or greater")
 
     qscript.PATH_TO_VIDEO_FOLDER = args.video_dir
+    if args.no_zoom:
+        qscript.ENABLE_ZOOM = False
 
     try:
         f = open(args.csv_file, newline="", encoding="utf-8-sig")
@@ -133,7 +161,8 @@ def main():
             print("    saved: %s" % path)
             if args.server:
                 ok = upload_and_preview(
-                    args.server, path, values["Company Name"], args.view_seconds
+                    args.server, path, values["Company Name"], args.view_seconds,
+                    args.process_timeout,
                 )
                 if not ok:
                     upload_failed += 1

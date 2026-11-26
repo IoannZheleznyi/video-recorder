@@ -30,14 +30,18 @@ A sample recording is available in [`demo/`](demo/).
 | `web_service.py` | Flask web service with a PostgreSQL database: upload, lookup by company name, serving of videos |
 | `video_client.py` | Client functions `UploadVideo(...)` and `GetVideoURL(...)` used by the recorder |
 | `requirements.txt` | Python dependencies (`playwright`, `flask`, `requests`, `psycopg2-binary`) |
-| `Dockerfile`, `docker-compose.yml`, `docker/`, `video_service.wsgi` | Docker setup: Apache + mod_wsgi + Flask and PostgreSQL (see below) |
+| `Dockerfile`, `docker-compose.yml`, `docker/`, `video_service.wsgi` | Docker setup: Apache + mod_wsgi + Flask, PostgreSQL, zoom worker (see below) |
+| `apply_zoom.py`, `zoom_worker.py` | Camtasia-style zoom: ffmpeg post-processing and the background worker |
+| `impressum.py`, `enrich_companies.py`, `schema.sql`, `companies.csv` | Company import and Impressum extraction with DeepSeek |
+| `tests/`, `requirements-dev.txt` | pytest suite |
 
 ## Requirements
 
 - Python 3.9+
 - Playwright for Python 1.49+ (installed from `requirements.txt`)
 - Flask, requests and psycopg2 (installed from `requirements.txt`)
-- Docker with Docker Compose for the web service and the database
+- Docker with Docker Compose for the web service, the database and the workers
+- beautifulsoup4 and lxml (Impressum parsing); ffmpeg only inside the Docker image (or locally for `apply_zoom.py`)
 - No other third-party libraries: the stdlib is used for everything else (`csv`, ...)
 
 ## Installation
@@ -176,6 +180,8 @@ docker compose exec db psql -U video_user -d videos -c "SELECT * FROM videos;"
 | `GET` | `/get_video_url?company_name=<name>` | `GetVideoURL`: returns `{"company_name", "video_url"}`, `404` for an unknown name |
 | `GET` | `/media/<filename>` | Serves an uploaded video file (supports range requests, so seeking works) |
 | `GET` | `/videos` | Lists all records |
+| `GET` / `POST` | `/upload_companies` | HTML form / CSV import of companies (see below) |
+| `GET` | `/companies`, `/companies/<company_name>` | Stored companies incl. extracted fields |
 
 Uploading the same `company_name` again updates the existing record (upsert, no duplicates).
 Errors are returned as JSON: `{"error": "..."}`; `503` means the database is unavailable.
@@ -196,6 +202,12 @@ CREATE TABLE IF NOT EXISTS videos (
 ```
 
 Only the path and the URL are stored, never the video bytes; the files live in `uploads/`.
+
+The zoom processing adds nullable columns to `videos` (added automatically with
+`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`, so an existing `db_data` volume is upgraded in place):
+`zoom_file_path`, `process_status` (default `'none'`), `process_error`, `process_base_url`,
+`processed_file_path`, `processed_video_url`, `processed_at`. The `companies` table is defined in
+`schema.sql` (see "Company data import" below).
 
 ### Files
 
@@ -236,6 +248,181 @@ recorder runs without it when `--server` is not used.
 - File names are derived from the company name and sanitized; different company names that
   would map to the same file name get a short hash suffix so they never overwrite each other.
 - Files are written to a temporary name and renamed, so a half-uploaded file is never served.
+
+## Camtasia-style zoom effect
+
+A zoom is a post effect: while recording, zoom events are written to a sidecar file; after
+recording, ffmpeg renders a smooth zoom-in, hold and zoom-out around each point.
+
+### Capture (qscript.py)
+
+- **F5** toggles the zoom at the current mouse position: the first press marks the start of the
+  zoom-in, the second press the start of the zoom-out (F5 does not reload the page).
+- **`window.__zoomAt(x, y)`** triggers the same toggle from the scenario; the Python helper
+  `ZoomAt(x, y)` calls it. Without coordinates the page's own pointer position is used.
+- A short colored ring shows the toggle (green = zoom-in, orange = zoom-out).
+- The default scenario zooms in while the query is typed and on the first result.
+  `python capture_video.py --no-zoom` (or `ZOOM=0`) records without zoom events.
+- When there is at least one event, `<name>.zoom.json` is written next to `<name>.webm`
+  (never when there are no events; a stale sidecar of an earlier run is removed):
+
+```json
+{"viewport": {"width": 1280, "height": 720}, "fps": 25, "zoom_factor": 2.0, "ramp_sec": 0.5,
+ "events": [{"t": 3.0, "x": 640, "y": 360, "type": "in"},
+            {"t": 8.0, "x": 640, "y": 360, "type": "out"}]}
+```
+
+`t` is measured from the moment the recorded page is created (the video start). The event
+time is taken from the page (`Date.now()`), so it stays exact even if the Python side handles it
+a little later. The visible ring in the recorded frames showed an offset of at most about
+0.1 s against these timestamps. `record_video_size` equals the viewport, so mouse pixels are video pixels.
+
+### Post-processing (apply_zoom.py)
+
+```bash
+python apply_zoom.py --video video/ACME_GmbH.webm              # writes video/ACME_GmbH.zoomed.webm
+python apply_zoom.py --video video/ACME_GmbH.webm --dry-run    # prints the ffmpeg command only
+python apply_zoom.py --video video/ACME_GmbH.webm --ffmpeg /opt/ffmpeg/bin/ffmpeg
+```
+
+Options: `--sidecar`, `--output`, `--supersample N` (default 4). Rules:
+
+- the crop is `iw/zoom x ih/zoom`, centered on the mouse point and clamped to the frame:
+  `x = clamp(px - iw/(2*zoom), 0, iw - iw/zoom)` (same for y)
+- ramps use smoothstep easing (ease-in and ease-out); the hold lasts until the next event
+- every `in` is paired with the next `out`; several non-overlapping pairs are supported
+  (a new zoom-in waits until the previous zoom-out has finished)
+- an `in` without an `out` holds the zoom to the end of the video
+- events without `type` (old sidecars) toggle in/out like F5; redundant events are ignored
+- no sidecar or no events: the video is copied unchanged
+- output: VP9 `.webm` with the input resolution
+- zoompan crops with whole pixels, which makes the motion shake; the video is therefore scaled up
+  (`--supersample`) before zoompan to get sub-pixel precision
+
+### In the Docker stack
+
+`ffmpeg` is installed in the image (the build fails if it lacks zoompan or libvpx-vp9). The
+`worker` container (same image, shared `uploads` volume) renders the zoom in the background:
+
+1. `POST /upload` accepts an optional `zoom_file` (the sidecar, which `UploadVideo` sends
+   automatically). With zoom events the video gets `process_status = 'pending'`.
+2. The worker takes pending videos (`FOR UPDATE SKIP LOCKED`), renders `<name>.zoomed.webm` and stores
+   `processed_file_path`, `processed_video_url`, `processed_at` and the status `done`
+   (or `failed` and `process_error`) in the `videos` table. Interrupted jobs are re-queued on start.
+   If the video is re-uploaded while it is processed, the stale result is discarded.
+3. The recorder waits for the result (`--process-timeout`, default 300 s) and previews the zoomed video.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/jobs/<id>/process` | queue (or re-queue) the processing of a video; `202`, `409` while it is being processed |
+| `GET` | `/jobs/<id>` | status, error and URLs of a job (`<id>` is the video id from `/upload` or `/videos`) |
+| `GET` | `/get_processed_url?company_name=<name>` | `{"status", "processed_video_url", "error"}` |
+
+Statuses: `none` (no zoom uploaded), `pending`, `processing`, `done`, `failed`.
+
+## Company data import and Impressum extraction (DeepSeek)
+
+### Import
+
+Open [http://localhost:8000/upload_companies](http://localhost:8000/upload_companies) (a plain
+HTML form) or use curl. The CSV is UTF-8, delimiter `;`, qualifier `"`:
+
+```
+URL;Company Name;Language;Country;Postcode;City;Street;HouseNo;Web
+```
+
+```bash
+curl -F "file=@companies.csv" http://localhost:8000/upload_companies
+# {"imported": 2, "updated": 0, "total_rows": 2}
+curl http://localhost:8000/companies
+curl "http://localhost:8000/companies?status=pending"        # or ?status=0 ... 5
+curl "http://localhost:8000/companies/nutrimmun%20GmbH"
+```
+
+`Company Name` (unique key) and `Web` are required columns; `Web` may be given without a scheme.
+Re-importing is idempotent: it updates only the CSV columns and never touches `status` or the
+extracted fields. The `companies` table is created from `schema.sql` at startup.
+
+### Enrichment
+
+The script runs inside the Docker stack (the database port is not published to the host):
+
+```bash
+cp .env.example .env            # then put DEEPSEEK_API_KEY into .env (never commit it)
+docker compose run --rm enrich --dry-run                    # no DeepSeek call, no DB write
+docker compose run --rm enrich --company "nutrimmun GmbH"   # one company
+docker compose run --rm enrich --limit 2                    # at most 2 rows
+docker compose run --rm enrich                              # all rows that are not OK yet
+```
+
+Options: `--company`, `--limit N`, `--status S` (a number or `pending`), `--dry-run`, `--delay SECONDS`.
+Rows with status OK are skipped unless `--company` or `--status 0` is given.
+The key is read from `DEEPSEEK_API_KEY` (environment or `.env`); `DEEPSEEK_MODEL` defaults to
+`deepseek-chat`. To spend as little as possible: use `--dry-run` first, work with `--company` / `--limit`,
+and rely on the skipping of finished rows; every company costs at most one request (plus a retry only
+when the answer is blank or not JSON).
+
+| Status | Name | Meaning |
+| --- | --- | --- |
+| `NULL` | pending | imported, not processed yet |
+| 0 | OK | fields detected and postcode, city, street and house number all filled |
+| 1 | NO_IMPRESSUM_LINK_FOUND | no Impressum/Imprint link on the home page |
+| 2 | PARSING_FAILED | no fields detected (empty JSON, blank or unparseable answer after the retries) |
+| 3 | ADDRESS_INCOMPLETE | fields detected, but postcode/city/street/house number not all filled |
+| 4 | ERROR | network error, HTTP 4xx/5xx, DeepSeek API error |
+| 5 | NO_WEBSITE | the web column is empty |
+
+The statuses are defined once, as the `CompanyStatus` IntEnum in `impressum.py`.
+
+### Token optimization
+
+The visible text (scripts, styles, nav, header, footer and forms removed) is sent unchanged when it
+is at most `MAX_TEXT_CHARS` (default 8000, about 2000 tokens). A longer text is cut to the legal block:
+
+1. **Boilerplate lines** (menus, cookie banners, "Datenschutz", "AGB", "(c) 2024", duplicate
+   "Impressum" items) are dropped; a line with contact data is never dropped.
+2. **Head anchor**: the first line that starts with a heading that opens the legal section
+   (Impressum, Angaben gemäß § 5 TMG/DDG, Anbieter, Diensteanbieter, Imprint, ...) minus a 60-character margin.
+3. **Tail anchor**: the legal data ends shortly after the last unmistakable signal (phone, VAT id,
+   e-mail, HRB/HRA, Registergericht/Amtsgericht, "vertreten durch", Geschäftsführer, Verantwortlich), so the
+   text is cut 400 characters after the last match. Long disclaimers ("Haftung für Inhalte",
+   "Streitschlichtung", ...) repeat words like "verantwortlich"; signals after the first disclaimer
+   heading are ignored as long as there is a signal before it.
+4. **Verification**: the result must contain the head anchor and a signal, otherwise the whole
+   text is used.
+5. **Last resort**: if it is still too long, the first and the last `MAX_TEXT_CHARS/2` characters are kept.
+
+Every company logs `before -> after chars (~tokens, saved %, strategy)`, and the run ends with a
+total. Most Impressum pages are below the threshold and are sent unchanged; the cut is covered by tests
+with bloated pages.
+
+### DeepSeek call
+
+`POST https://api.deepseek.com/chat/completions` with `response_format = json_object`, a system prompt
+containing "JSON" and the exact schema, `max_tokens = 1024` and `temperature = 0`. A blank or non-JSON
+answer is retried twice with a growing pause; HTTP errors are not retried. The key is only sent in the
+`Authorization` header and is never logged or stored.
+
+Not implemented: the optional Playwright fallback for pages whose Impressum link is created by JavaScript
+(such a company gets status 1), and robots.txt handling (a pause of one second between requests is used).
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite covers the zoom math (ramps, clamping, several and open-ended pairs, old sidecars, the copy
+path), the capture helpers, the Impressum link search, the text optimization, the DeepSeek client
+(JSON mode, retries, errors) and every status path of the enrichment, all without network access.
+`test_ffmpeg_integration.py` renders real videos and is skipped when ffmpeg with zoompan is missing.
+`test_docker_integration.py` checks the running stack (ffmpeg in the images, upload, zoom job):
+
+```bash
+docker compose up --build -d
+RUN_DOCKER_TESTS=1 pytest tests/test_docker_integration.py
+```
 
 ## Input format
 

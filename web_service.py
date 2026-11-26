@@ -19,7 +19,10 @@ Endpoints:
 Videos are stored on disk in ./uploads next to this file; the database keeps
 only the company name, the file path and the URL.
 """
+import csv
 import hashlib
+import io
+import json
 import mimetypes
 import os
 import re
@@ -29,15 +32,20 @@ from urllib.parse import quote
 
 import psycopg2
 import psycopg2.extras
-from flask import Flask, g, jsonify, request, send_from_directory
+from flask import Flask, g, jsonify, render_template_string, request, send_from_directory
+
+import apply_zoom
+from impressum import status_name
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
+SCHEMA_FILE = os.path.join(BASE_DIR, "schema.sql")
 
 ALLOWED_EXTENSIONS = {".webm", ".mp4", ".mov", ".mkv", ".m4v", ".ogv"}
 DEFAULT_EXTENSION = ".webm"
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024
 SCHEMA_LOCK_ID = 727274
+MAX_ZOOM_FILE_BYTES = 1024 * 1024
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -46,23 +54,50 @@ CREATE TABLE IF NOT EXISTS videos (
     file_path TEXT NOT NULL,
     video_url TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    zoom_file_path TEXT,
+    process_status TEXT NOT NULL DEFAULT 'none',
+    process_error TEXT,
+    process_base_url TEXT,
+    processed_file_path TEXT,
+    processed_video_url TEXT,
+    processed_at TIMESTAMPTZ
 )
 """
 
+MIGRATIONS = [
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS zoom_file_path TEXT",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS process_status TEXT NOT NULL DEFAULT 'none'",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS process_error TEXT",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS process_base_url TEXT",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processed_file_path TEXT",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processed_video_url TEXT",
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ",
+]
+
 UPSERT_SQL = """
-INSERT INTO videos (company_name, file_path, video_url)
-VALUES (%s, %s, %s)
+INSERT INTO videos (company_name, file_path, video_url, zoom_file_path,
+                    process_status, process_base_url)
+VALUES (%s, %s, %s, %s, %s, %s)
 ON CONFLICT (company_name) DO UPDATE SET
     file_path = EXCLUDED.file_path,
     video_url = EXCLUDED.video_url,
+    zoom_file_path = EXCLUDED.zoom_file_path,
+    process_status = EXCLUDED.process_status,
+    process_base_url = EXCLUDED.process_base_url,
+    process_error = NULL,
+    processed_file_path = NULL,
+    processed_video_url = NULL,
+    processed_at = NULL,
     updated_at = NOW()
+RETURNING id
 """
 
 mimetypes.add_type("video/webm", ".webm")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES
+app.json.ensure_ascii = False
 
 
 def _env(name, default=None):
@@ -130,12 +165,28 @@ def init_storage():
             with conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK_ID,))
                 cur.execute(SCHEMA)
+                for statement in MIGRATIONS:
+                    cur.execute(statement)
+                with open(SCHEMA_FILE, encoding="utf-8") as handle:
+                    cur.execute(handle.read())
     finally:
         conn.close()
 
 
 def error_response(message, status):
     return jsonify({"error": message}), status
+
+
+def remove_file(path):
+    if path:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def isoformat(value):
+    return value.isoformat() if value is not None else None
 
 
 def make_video_url(filename):
@@ -147,6 +198,8 @@ def build_filename(cur, company_name, extension):
     """File name derived from the company name, unique per company."""
     stem = re.sub(r"[^\w.-]+", "_", company_name, flags=re.UNICODE).strip("._")
     stem = stem[:100] or "video"
+    if stem.endswith(".zoomed"):
+        stem += "_"
     filename = stem + extension
     cur.execute(
         "SELECT company_name FROM videos WHERE file_path = %s",
@@ -192,6 +245,19 @@ def upload_video():
             400,
         )
 
+    zoom_bytes = None
+    zoom_upload = request.files.get("zoom_file")
+    if zoom_upload is not None and zoom_upload.filename:
+        raw = zoom_upload.read(MAX_ZOOM_FILE_BYTES + 1)
+        if len(raw) > MAX_ZOOM_FILE_BYTES:
+            return error_response("Zoom file is too large.", 400)
+        try:
+            plan = apply_zoom.parse_sidecar(json.loads(raw.decode("utf-8")))
+        except ValueError as exc:
+            return error_response("Invalid zoom file: %s" % exc, 400)
+        if plan.events:
+            zoom_bytes = raw
+
     db = get_db()
     with get_cursor() as cur:
         filename = build_filename(cur, company_name, extension)
@@ -210,13 +276,29 @@ def upload_video():
             os.remove(temp_path)
         return error_response("Could not store the file: %s" % exc, 500)
 
+    zoom_path = apply_zoom.sidecar_path_for(file_path)
+    if zoom_bytes is not None:
+        try:
+            with open(zoom_path, "wb") as handle:
+                handle.write(zoom_bytes)
+        except OSError as exc:
+            return error_response("Could not store the zoom file: %s" % exc, 500)
+    else:
+        remove_file(zoom_path)
+        zoom_path = None
+    status = "pending" if zoom_bytes is not None else "none"
+    base_url = request.host_url if zoom_bytes is not None else None
+
     try:
         with get_cursor() as cur:
             cur.execute(
-                "SELECT file_path FROM videos WHERE company_name = %s", (company_name,)
+                "SELECT file_path, zoom_file_path, processed_file_path "
+                "FROM videos WHERE company_name = %s", (company_name,)
             )
             previous = cur.fetchone()
-            cur.execute(UPSERT_SQL, (company_name, file_path, video_url))
+            cur.execute(UPSERT_SQL, (company_name, file_path, video_url,
+                                     zoom_path, status, base_url))
+            video_id = cur.fetchone()["id"]
         db.commit()
     except psycopg2.OperationalError:
         raise
@@ -224,13 +306,19 @@ def upload_video():
         db.rollback()
         return error_response("Database error: %s" % exc, 500)
 
-    if previous is not None and previous["file_path"] != file_path:
-        try:
-            os.remove(previous["file_path"])
-        except OSError:
-            pass
+    if previous is not None:
+        if previous["file_path"] != file_path:
+            remove_file(previous["file_path"])
+        if previous["zoom_file_path"] not in (None, zoom_path):
+            remove_file(previous["zoom_file_path"])
+        remove_file(previous["processed_file_path"])
 
-    return jsonify({"company_name": company_name, "video_url": video_url})
+    return jsonify({
+        "id": video_id,
+        "company_name": company_name,
+        "video_url": video_url,
+        "process_status": status,
+    })
 
 
 @app.route("/get_video_url", methods=["GET"])
@@ -254,6 +342,217 @@ def get_video_url():
     })
 
 
+def job_payload(row):
+    return {
+        "id": row["id"],
+        "company_name": row["company_name"],
+        "status": row["process_status"],
+        "error": row["process_error"],
+        "video_url": make_video_url(os.path.basename(row["file_path"])),
+        "processed_video_url": row["processed_video_url"],
+        "processed_at": isoformat(row["processed_at"]),
+    }
+
+
+JOB_COLUMNS = (
+    "id, company_name, file_path, process_status, process_error, "
+    "processed_video_url, processed_at"
+)
+
+
+@app.route("/jobs/<int:video_id>/process", methods=["POST"])
+def start_processing(video_id):
+    """Queue (or re-queue) the zoom processing of a video; the worker picks it up."""
+    with get_cursor() as cur:
+        cur.execute(
+            "UPDATE videos SET process_status = 'pending', process_error = NULL, "
+            "process_base_url = %s WHERE id = %s AND process_status <> 'processing' "
+            "RETURNING id",
+            (request.host_url, video_id),
+        )
+        queued = cur.fetchone()
+        exists = queued is not None
+        if not exists:
+            cur.execute("SELECT id FROM videos WHERE id = %s", (video_id,))
+            exists = cur.fetchone() is not None
+    get_db().commit()
+    if not exists:
+        return error_response("Video %d was not found." % video_id, 404)
+    if queued is None:
+        return error_response("Video %d is being processed right now." % video_id, 409)
+    return jsonify({"id": video_id, "status": "pending"}), 202
+
+
+@app.route("/jobs/<int:video_id>", methods=["GET"])
+def get_job(video_id):
+    with get_cursor() as cur:
+        cur.execute("SELECT %s FROM videos WHERE id = %%s" % JOB_COLUMNS, (video_id,))
+        row = cur.fetchone()
+    if row is None:
+        return error_response("Video %d was not found." % video_id, 404)
+    return jsonify(job_payload(row))
+
+
+@app.route("/get_processed_url", methods=["GET"])
+def get_processed_url():
+    company_name = (request.args.get("company_name") or "").strip()
+    if not company_name:
+        return error_response("Query parameter 'company_name' is required.", 400)
+    with get_cursor() as cur:
+        cur.execute("SELECT %s FROM videos WHERE company_name = %%s" % JOB_COLUMNS,
+                    (company_name,))
+        row = cur.fetchone()
+    if row is None:
+        return error_response("Company '%s' was not found." % company_name, 404)
+    return jsonify({
+        "company_name": row["company_name"],
+        "status": row["process_status"],
+        "error": row["process_error"],
+        "processed_video_url": row["processed_video_url"],
+    })
+
+
+CSV_COLUMNS = {
+    "Company Name": "company_name",
+    "Language": "language",
+    "Country": "country",
+    "Postcode": "postcode",
+    "City": "city",
+    "Street": "street",
+    "HouseNo": "house_no",
+    "Web": "web",
+}
+CSV_REQUIRED_HEADERS = ("Company Name", "Web")
+
+COMPANY_COLUMNS = (
+    "id, company_name, language, country, postcode, city, street, house_no, web, status, "
+    "impressum_url, legal_name, postal_address, handelsregister, vat_number, phone, email, "
+    "responsible_person, raw_json, created_at, updated_at"
+)
+
+COMPANY_UPSERT_SQL = """
+INSERT INTO companies (company_name, language, country, postcode, city, street, house_no, web)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+ON CONFLICT (company_name) DO UPDATE SET
+    language = EXCLUDED.language,
+    country = EXCLUDED.country,
+    postcode = EXCLUDED.postcode,
+    city = EXCLUDED.city,
+    street = EXCLUDED.street,
+    house_no = EXCLUDED.house_no,
+    web = EXCLUDED.web,
+    updated_at = NOW()
+"""
+
+UPLOAD_COMPANIES_PAGE = """<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Upload companies</title></head>
+<body>
+<h1>Upload companies (CSV)</h1>
+<p>UTF-8, delimiter <code>;</code>, qualifier <code>"</code>. Columns:
+<code>URL;Company Name;Language;Country;Postcode;City;Street;HouseNo;Web</code></p>
+<form method="post" action="/upload_companies" enctype="multipart/form-data">
+  <input type="file" name="file" accept=".csv,text/csv" required>
+  <button type="submit">Upload</button>
+</form>
+<p><a href="/companies">Show the stored companies (JSON)</a></p>
+</body>
+</html>
+"""
+
+
+def company_json(row):
+    item = dict(row)
+    item["created_at"] = isoformat(item["created_at"])
+    item["updated_at"] = isoformat(item["updated_at"])
+    item["status_name"] = status_name(item["status"])
+    return item
+
+
+@app.route("/upload_companies", methods=["GET"])
+def upload_companies_form():
+    return render_template_string(UPLOAD_COMPANIES_PAGE)
+
+
+@app.route("/upload_companies", methods=["POST"])
+def upload_companies():
+    """Import / update companies from a CSV; enrichment results are never touched."""
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return error_response("Field 'file' with a CSV file is required.", 400)
+    try:
+        text = upload.read().decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return error_response("The CSV file must be UTF-8 encoded.", 400)
+
+    reader = csv.DictReader(io.StringIO(text), delimiter=";", quotechar='"')
+    headers = reader.fieldnames or []
+    missing = [name for name in CSV_REQUIRED_HEADERS if name not in headers]
+    if missing:
+        return error_response("Missing CSV column(s): %s." % ", ".join(missing), 400)
+
+    imported = updated = skipped = total = 0
+    db = get_db()
+    try:
+        with get_cursor() as cur:
+            for row in reader:
+                total += 1
+                values = {column: (row.get(header) or "").strip() or None
+                          for header, column in CSV_COLUMNS.items()}
+                if not values["company_name"]:
+                    skipped += 1
+                    continue
+                cur.execute("SELECT 1 FROM companies WHERE company_name = %s",
+                            (values["company_name"],))
+                exists = cur.fetchone() is not None
+                cur.execute(COMPANY_UPSERT_SQL, tuple(values[c] for c in CSV_COLUMNS.values()))
+                if exists:
+                    updated += 1
+                else:
+                    imported += 1
+        db.commit()
+    except psycopg2.OperationalError:
+        raise
+    except psycopg2.Error as exc:
+        db.rollback()
+        return error_response("Database error: %s" % exc, 500)
+
+    result = {"imported": imported, "updated": updated, "total_rows": total}
+    if skipped:
+        result["skipped"] = skipped
+    return jsonify(result)
+
+
+@app.route("/companies", methods=["GET"])
+def list_companies():
+    sql = "SELECT %s FROM companies" % COMPANY_COLUMNS
+    params = []
+    status = (request.args.get("status") or "").strip().lower()
+    if status in ("null", "pending"):
+        sql += " WHERE status IS NULL"
+    elif status:
+        if not status.lstrip("-").isdigit():
+            return error_response("Query parameter 'status' must be a number or 'pending'.", 400)
+        sql += " WHERE status = %s"
+        params.append(int(status))
+    sql += " ORDER BY id"
+    with get_cursor() as cur:
+        cur.execute(sql, params)
+        rows = cur.fetchall()
+    return jsonify([company_json(row) for row in rows])
+
+
+@app.route("/companies/<path:company_name>", methods=["GET"])
+def get_company(company_name):
+    with get_cursor() as cur:
+        cur.execute("SELECT %s FROM companies WHERE company_name = %%s" % COMPANY_COLUMNS,
+                    (company_name,))
+        row = cur.fetchone()
+    if row is None:
+        return error_response("Company '%s' was not found." % company_name, 404)
+    return jsonify(company_json(row))
+
+
 @app.route("/media/<filename>", methods=["GET"])
 def media(filename):
     return send_from_directory(UPLOAD_DIR, filename)
@@ -263,7 +562,8 @@ def media(filename):
 def list_videos():
     with get_cursor() as cur:
         cur.execute(
-            "SELECT id, company_name, file_path, video_url, created_at, updated_at "
+            "SELECT id, company_name, file_path, video_url, created_at, updated_at, "
+            "process_status, processed_video_url, processed_at "
             "FROM videos ORDER BY id"
         )
         rows = cur.fetchall()
@@ -272,6 +572,7 @@ def list_videos():
         item = dict(row)
         item["created_at"] = item["created_at"].isoformat()
         item["updated_at"] = item["updated_at"].isoformat()
+        item["processed_at"] = isoformat(item["processed_at"])
         result.append(item)
     return jsonify(result)
 

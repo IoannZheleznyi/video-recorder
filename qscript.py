@@ -11,6 +11,7 @@ Playwright's video does not capture the OS cursor, so the cursor, the yellow
 highlight, the click ripple and the callout are all injected into the page
 with context.add_init_script() (they survive page navigations).
 """
+import json
 import math
 import os
 import random
@@ -29,6 +30,12 @@ HEADLESS = os.environ.get("HEADLESS", "0").strip().lower() in ("1", "true", "yes
 RESULTS_TIMEOUT_S = 60
 CHALLENGE_TIMEOUT_S = 180
 
+VIDEO_FPS = 25
+ZOOM_FACTOR = 2.0
+ZOOM_RAMP_SEC = 0.5
+ZOOM_SIDECAR_SUFFIX = ".zoom.json"
+ENABLE_ZOOM = os.environ.get("ZOOM", "1").strip().lower() not in ("0", "false", "no")
+
 SEL_SEARCH_BOX = 'textarea[name="q"]'
 SEL_SEARCH_BUTTON = 'form button[type="submit"]'
 SEL_SEARCH_BUTTON_SCOPED = 'form:has(textarea[name="q"]) button[type="submit"]'
@@ -37,6 +44,8 @@ SEL_FIRST_RESULT = (
 )
 
 _state = {"page": None, "x": 0.0, "y": 0.0, "headless": False}
+
+_zoom = {"events": [], "zoomed": False, "t0": 0.0}
 
 INIT_SCRIPT = r"""
 (() => {
@@ -154,6 +163,42 @@ INIT_SCRIPT = r"""
       setTimeout(() => c.remove(), fadeMs + 50);
     }, fadeMs + holdMs);
   };
+
+  // zoom marker: F5 (or window.__zoomAt(x, y)) toggles the zoom at a point.
+  // The Python side decides in/out and records the event, see _record_zoom().
+  function zoomRing(px, py, type) {
+    if (!attach()) return;
+    const color = type === 'in' ? 'rgba(34,197,94,0.95)' : 'rgba(249,115,22,0.95)';
+    const ring = document.createElement('div');
+    ring.style.cssText =
+      'position:absolute;left:' + (px - 28) + 'px;top:' + (py - 28) + 'px;' +
+      'width:56px;height:56px;box-sizing:border-box;border-radius:50%;' +
+      'border:5px solid ' + color + ';pointer-events:none;';
+    root.insertBefore(ring, arrow);
+    const anim = ring.animate(
+      [{ transform: 'scale(0.6)', opacity: 1 }, { transform: 'scale(1.4)', opacity: 0 }],
+      { duration: 900, easing: 'ease-out' }
+    );
+    anim.onfinish = () => ring.remove();
+  }
+
+  window.__zoomAt = async (px, py) => {
+    if (typeof window.__zoomRecord !== 'function') return null;
+    if (typeof px !== 'number' || typeof py !== 'number') {
+      px = x >= 0 ? x : window.innerWidth / 2;
+      py = y >= 0 ? y : window.innerHeight / 2;
+    }
+    const type = await window.__zoomRecord(px, py, Date.now());
+    zoomRing(px, py, type);
+    return type;
+  };
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'F5' && !e.repeat) {
+      e.preventDefault();
+      window.__zoomAt();
+    }
+  }, true);
 })();
 """
 
@@ -183,6 +228,77 @@ def ShowCallout(text, bgColor="#FFE600", textColor="#000000", fade=True,
         )
     except PlaywrightError:
         pass
+
+
+def _pause(seconds):
+    """Sleep while still processing browser events (so F5 presses are handled at once)."""
+    page = _state["page"]
+    if page is None:
+        time.sleep(seconds)
+        return
+    try:
+        page.wait_for_timeout(int(seconds * 1000))
+    except PlaywrightError:
+        time.sleep(seconds)
+
+
+def _record_zoom(x, y, timestamp_ms):
+    """Binding called by the page on every F5 / window.__zoomAt(): toggles in/out and stores the event.
+
+    The time comes from the page (Date.now()), so it stays exact even if this
+    process handles the call a little later.
+    """
+    kind = "out" if _zoom["zoomed"] else "in"
+    _zoom["zoomed"] = not _zoom["zoomed"]
+    seconds = max(0.0, timestamp_ms / 1000.0 - _zoom["t0"])
+    _zoom["events"].append({
+        "t": round(seconds, 3),
+        "x": int(round(x)),
+        "y": int(round(y)),
+        "type": kind,
+    })
+    return kind
+
+
+def ZoomAt(x=None, y=None, page=None):
+    """Toggle the zoom (in, then out, ...) at (x, y); the same as pressing F5.
+
+    Without coordinates the page's own pointer position is used (the real mouse
+    position, also when an operator moves the mouse). Returns "in" or "out".
+    """
+    page = page or _state["page"]
+    if page is None or not ENABLE_ZOOM:
+        return None
+    try:
+        return page.evaluate(
+            "([x, y]) => window.__zoomAt ? window.__zoomAt(x, y) : null", [x, y])
+    except PlaywrightError:
+        return None
+
+
+def write_zoom_sidecar(video_path, events=None):
+    """Write <video>.zoom.json next to the video, only when there is at least one event.
+
+    Returns the sidecar path, or None when there were no events (a stale
+    sidecar of an earlier recording with the same name is removed then).
+    """
+    events = _zoom["events"] if events is None else events
+    path = os.path.splitext(video_path)[0] + ZOOM_SIDECAR_SUFFIX
+    if not events:
+        if os.path.exists(path):
+            os.remove(path)
+        return None
+    data = {
+        "viewport": {"width": VIEWPORT["width"], "height": VIEWPORT["height"]},
+        "fps": VIDEO_FPS,
+        "zoom_factor": ZOOM_FACTOR,
+        "ramp_sec": ZOOM_RAMP_SEC,
+        "events": list(events),
+    }
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(data, handle, indent=2)
+        handle.write("\n")
+    return path
 
 
 def _ease(t):
@@ -265,11 +381,11 @@ def _move_and_click(page, locator):
     for _ in range(4):
         tx, ty = _target_point(locator)
         _glide(page, tx, ty)
-        time.sleep(0.25)
+        _pause(0.25)
         if _point_hits(locator, _state["x"], _state["y"]):
             break
     page.mouse.down()
-    time.sleep(0.09)
+    _pause(0.09)
     page.mouse.up()
 
 
@@ -342,7 +458,7 @@ def _type_like_human(page, text):
         delay = random.uniform(0.06, 0.18)
         if ch == " ":
             delay += random.uniform(0.05, 0.15)
-        time.sleep(delay)
+        _pause(delay)
 
 
 def _challenge_visible(page):
@@ -438,7 +554,7 @@ def _scenario(page, url, company_name, postcode, city, street, house_no):
 
     _state["x"], _state["y"] = 120.0, 120.0
     page.mouse.move(120, 120)
-    time.sleep(0.8)
+    _pause(0.8)
 
     address = ", ".join(p for p in (
         ("%s %s" % (street, house_no)).strip(),
@@ -447,28 +563,34 @@ def _scenario(page, url, company_name, postcode, city, street, house_no):
     ShowCallout("%s: %s" % (company_name, address) if address else company_name)
 
     _move_and_click(page, page.locator(SEL_SEARCH_BOX).first)
-    time.sleep(0.5)
+    _pause(0.5)
+    ZoomAt()
 
     query = "Magento developer in %s" % city if city else "Magento developer"
     _type_like_human(page, query)
-    time.sleep(0.6)
+    _pause(0.6)
+    ZoomAt()
 
     _submit_search(page)
 
     _wait_for_results(page)
     page.mouse.move(_state["x"], _state["y"])
-    time.sleep(1.0)
+    _pause(1.0)
     ShowCallout("Opening the first result", hold=1.0)
 
-    _move_and_click(page, page.locator(SEL_FIRST_RESULT).first)
+    first_result = page.locator(SEL_FIRST_RESULT).first
+    target_x, target_y = _target_point(first_result)
+    ZoomAt(target_x, target_y)
+    _move_and_click(page, first_result)
     try:
         page.wait_for_load_state("load", timeout=20000)
     except (PlaywrightTimeout, PlaywrightError):
         pass
-    time.sleep(1.0)
+    _pause(1.0)
     page.mouse.move(_state["x"], _state["y"])
+    ZoomAt()
     ShowCallout("Done", hold=1.0)
-    time.sleep(4.5)
+    _pause(4.5)
 
 
 def CaptureVideo_Magento(
@@ -504,7 +626,11 @@ def CaptureVideo_Magento(
             )
             try:
                 context.add_init_script(INIT_SCRIPT)
+                _zoom.update(events=[], zoomed=False, t0=time.time())
+                if ENABLE_ZOOM:
+                    context.expose_function("__zoomRecord", _record_zoom)
                 page = context.new_page()
+                _zoom["t0"] = time.time()
                 page.set_default_timeout(30000)
                 _state["page"] = page
                 _scenario(page, url, company_name, postcode, city, street, house_no)
@@ -541,6 +667,7 @@ def CaptureVideo_Magento(
 
         dest = os.path.join(folder, _safe_filename(company_name) + ".webm")
         os.replace(str(video_src), dest)
+        write_zoom_sidecar(dest)
         return os.path.abspath(dest)
     except Exception as exc:
         print("[qscript] error: %s" % exc)
