@@ -1,14 +1,14 @@
 """capture_video.py - reads input.csv and records one video per row.
 
 Usage:
-    python capture_video.py                       # uses ./input.csv, videos -> ./video
-    python capture_video.py data.csv              # another CSV file
-    python capture_video.py --video-dir out       # another output folder
-    python capture_video.py --server http://127.0.0.1:8000
+    python recorder/capture_video.py                       # uses ./input.csv, videos -> ./video
+    python recorder/capture_video.py data.csv              # another CSV file
+    python recorder/capture_video.py --video-dir out       # another output folder
+    python recorder/capture_video.py --server http://127.0.0.1:8000
                                                   # upload every video and preview it
-    python capture_video.py --server http://127.0.0.1:8000 --view-seconds 0
+    python recorder/capture_video.py --server http://127.0.0.1:8000 --view-seconds 0
                                                   # keep the preview open until Enter
-    python capture_video.py --no-zoom             # record without zoom events
+    python recorder/capture_video.py --no-zoom             # record without zoom events
 
 When the recording contains zoom events (F5 or the scenario), a <video>.zoom.json
 sidecar is written next to the video. With --server the sidecar is uploaded too, the
@@ -16,10 +16,12 @@ server applies the zoom (ffmpeg, worker container) and the processed video is pr
 """
 import argparse
 import csv
+import os
 import sys
 
-import apply_zoom
 import qscript
+
+DEFAULT_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "input.csv")
 
 EXPECTED_COLUMNS = [
     "URL", "Company Name", "Language", "Country",
@@ -30,6 +32,14 @@ PLAY_SCRIPT = (
     "() => { const v = document.querySelector('video');"
     " if (v) { v.muted = true; v.play().catch(() => {}); } }"
 )
+
+
+def find_sidecar(video_path):
+    """<name>.zoom.json (or <name>.webm.zoom.json) next to the video, if it exists."""
+    for candidate in (os.path.splitext(video_path)[0] + ".zoom.json", video_path + ".zoom.json"):
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 def preview_video(video_url, view_seconds):
@@ -80,7 +90,7 @@ def upload_and_preview(server_url, video_path, company_name, view_seconds, proce
 
     ok = True
     preview_url = video_url
-    if apply_zoom.find_sidecar(video_path) and process_timeout > 0:
+    if find_sidecar(video_path) and process_timeout > 0:
         print("    waiting for the zoom processing (up to %d s)..." % process_timeout)
         try:
             preview_url = WaitForProcessedVideo(server_url, company_name, timeout=process_timeout)
@@ -99,8 +109,8 @@ def upload_and_preview(server_url, video_path, company_name, view_seconds, proce
 
 def main():
     parser = argparse.ArgumentParser(description="Record browser videos for every CSV row.")
-    parser.add_argument("csv_file", nargs="?", default="input.csv",
-                        help="path to the input CSV (default: input.csv)")
+    parser.add_argument("csv_file", nargs="?", default=DEFAULT_CSV,
+                        help="path to the input CSV (default: input.csv next to this script)")
     parser.add_argument("--video-dir", default="./video",
                         help="folder for the videos (default: ./video)")
     parser.add_argument("--server", default=None, metavar="URL",

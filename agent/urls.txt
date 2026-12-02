@@ -1,0 +1,8 @@
+# One URL per line; blank lines and lines starting with # are ignored.
+# A bare domain gets https:// automatically.
+rupp-onlineshop.de
+samenfest.de
+schmuckshopping.de
+senso-care.de
+schoen-und-wieder.de
+semilac.de

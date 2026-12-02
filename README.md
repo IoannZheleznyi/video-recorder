@@ -22,18 +22,60 @@ A sample recording is available in [`demo/`](demo/).
 
 ## Project structure
 
-| File | Purpose |
-| --- | --- |
-| `capture_video.py` | Main script: reads the CSV and calls `qscript.CaptureVideo_Magento(...)` for every row |
-| `qscript.py` | Automation module: `CaptureVideo_Magento(...)`, `ShowCallout(...)`, global `PATH_TO_VIDEO_FOLDER` |
-| `input.csv` | Sample input (3 rows) |
-| `web_service.py` | Flask web service with a PostgreSQL database: upload, lookup by company name, serving of videos |
-| `video_client.py` | Client functions `UploadVideo(...)` and `GetVideoURL(...)` used by the recorder |
-| `requirements.txt` | Python dependencies (`playwright`, `flask`, `requests`, `psycopg2-binary`) |
-| `Dockerfile`, `docker-compose.yml`, `docker/`, `video_service.wsgi` | Docker setup: Apache + mod_wsgi + Flask, PostgreSQL, zoom worker (see below) |
-| `apply_zoom.py`, `zoom_worker.py` | Camtasia-style zoom: ffmpeg post-processing and the background worker |
-| `impressum.py`, `enrich_companies.py`, `schema.sql`, `companies.csv` | Company import and Impressum extraction with DeepSeek |
-| `tests/`, `requirements-dev.txt` | pytest suite |
+```text
+video-recorder/
+├── recorder/                        Browser recorder (Playwright)
+│   ├── capture_video.py             reads the CSV, records one video per row, uploads and previews it
+│   ├── qscript.py                   CaptureVideo_Magento(...), cursor effects, F5 zoom capture, sidecar
+│   ├── video_client.py              UploadVideo / GetVideoURL / WaitForProcessedVideo
+│   └── input.csv                    sample input
+│
+├── service/                         Web service, workers and tools (run inside Docker)
+│   ├── web_service.py               Flask app: videos, zoom jobs, companies (PostgreSQL)
+│   ├── video_service.wsgi           WSGI entry point for Apache + mod_wsgi
+│   ├── zoom_worker.py               background worker that renders the zoom
+│   ├── apply_zoom.py                zoom post-processing with ffmpeg (also a CLI)
+│   ├── impressum.py                 Impressum parsing, token optimization, DeepSeek client
+│   ├── enrich_companies.py          company enrichment script
+│   ├── schema.sql                   companies table (idempotent)
+│   └── companies.csv                sample companies
+│
+├── agent/                           AI browser agent (Browser-Use + DeepSeek)
+│   ├── magento_cart_agent.py        launcher, CDP bridge, verify_magento_cart, loop, screenshot
+│   └── urls.txt                     sample input
+│
+├── docker/
+│   ├── apache/
+│   │   └── video-service.conf       Apache VirtualHost + mod_wsgi daemon
+│   ├── entrypoint.sh                starts Apache in the foreground
+│   └── requirements.txt             dependencies of the image only
+│
+├── tests/                           pytest suite
+│   ├── conftest.py
+│   ├── test_zoom_logic.py
+│   ├── test_qscript_zoom.py
+│   ├── test_ffmpeg_integration.py
+│   ├── test_impressum.py
+│   ├── test_enrich.py
+│   ├── test_magento_agent.py
+│   └── test_docker_integration.py
+│
+├── demo/                            sample recordings and agent results
+├── Dockerfile                       Apache + mod_wsgi + Flask + ffmpeg image
+├── docker-compose.yml               services: web, worker, enrich (profile "tools"), db
+├── requirements.txt                 host tools: recorder, agent, tests
+├── requirements-dev.txt             requirements.txt + pytest
+├── .env.example                     template for .env (DeepSeek key, optional settings)
+├── .gitignore / .dockerignore
+└── README.md
+```
+
+Created while running and ignored by Git: `video/` (recordings), `checkout_screenshots/` and `cart_results.json`
+(agent output), `.env` (your secrets), `.venv/` and `.venv-agent/`.
+
+Run every command of this README from the repository root. File names in the later sections refer to the
+folders above (for example `python recorder/capture_video.py`, `python service/apply_zoom.py`,
+`python agent/magento_cart_agent.py`).
 
 ## Requirements
 
@@ -67,18 +109,18 @@ python -m playwright install chromium
 ## Usage
 
 ```bash
-python capture_video.py
+python recorder/capture_video.py
 ```
 
 Optional arguments:
 
 ```bash
-python capture_video.py data.csv              # another CSV file
-python capture_video.py --video-dir out       # another output folder
-HEADLESS=1 python capture_video.py            # run without a browser window (macOS / Linux)
+python recorder/capture_video.py data.csv              # another CSV file
+python recorder/capture_video.py --video-dir out       # another output folder
+HEADLESS=1 python recorder/capture_video.py            # run without a browser window (macOS / Linux)
 ```
 
-On Windows PowerShell use `$env:HEADLESS="1"; python capture_video.py`.
+On Windows PowerShell use `$env:HEADLESS="1"; python recorder/capture_video.py`.
 
 By default the browser window is shown: it is more reliable against bot detection. If no display is available, the script falls back to headless mode automatically.
 
@@ -136,9 +178,9 @@ changing them run `docker compose down -v` once to recreate the data.
 ### Use it with the recorder
 
 ```bash
-python capture_video.py --server http://127.0.0.1:8000
-python capture_video.py --server http://127.0.0.1:8000 --view-seconds 20
-python capture_video.py --server http://127.0.0.1:8000 --view-seconds 0
+python recorder/capture_video.py --server http://127.0.0.1:8000
+python recorder/capture_video.py --server http://127.0.0.1:8000 --view-seconds 20
+python recorder/capture_video.py --server http://127.0.0.1:8000 --view-seconds 0
 ```
 
 After each recorded video the recorder uploads it, prints the returned URL and opens it in
@@ -262,7 +304,7 @@ recording, ffmpeg renders a smooth zoom-in, hold and zoom-out around each point.
   `ZoomAt(x, y)` calls it. Without coordinates the page's own pointer position is used.
 - A short colored ring shows the toggle (green = zoom-in, orange = zoom-out).
 - The default scenario zooms in while the query is typed and on the first result.
-  `python capture_video.py --no-zoom` (or `ZOOM=0`) records without zoom events.
+  `python recorder/capture_video.py --no-zoom` (or `ZOOM=0`) records without zoom events.
 - When there is at least one event, `<name>.zoom.json` is written next to `<name>.webm`
   (never when there are no events; a stale sidecar of an earlier run is removed):
 
@@ -280,9 +322,9 @@ a little later. The visible ring in the recorded frames showed an offset of at m
 ### Post-processing (apply_zoom.py)
 
 ```bash
-python apply_zoom.py --video video/ACME_GmbH.webm              # writes video/ACME_GmbH.zoomed.webm
-python apply_zoom.py --video video/ACME_GmbH.webm --dry-run    # prints the ffmpeg command only
-python apply_zoom.py --video video/ACME_GmbH.webm --ffmpeg /opt/ffmpeg/bin/ffmpeg
+python service/apply_zoom.py --video video/ACME_GmbH.webm              # writes video/ACME_GmbH.zoomed.webm
+python service/apply_zoom.py --video video/ACME_GmbH.webm --dry-run    # prints the ffmpeg command only
+python service/apply_zoom.py --video video/ACME_GmbH.webm --ffmpeg /opt/ffmpeg/bin/ffmpeg
 ```
 
 Options: `--sidecar`, `--output`, `--supersample N` (default 4). Rules:
@@ -332,7 +374,7 @@ URL;Company Name;Language;Country;Postcode;City;Street;HouseNo;Web
 ```
 
 ```bash
-curl -F "file=@companies.csv" http://localhost:8000/upload_companies
+curl -F "file=@service/companies.csv" http://localhost:8000/upload_companies
 # {"imported": 2, "updated": 0, "total_rows": 2}
 curl http://localhost:8000/companies
 curl "http://localhost:8000/companies?status=pending"        # or ?status=0 ... 5
@@ -423,6 +465,94 @@ path), the capture helpers, the Impressum link search, the text optimization, th
 docker compose up --build -d
 RUN_DOCKER_TESTS=1 pytest tests/test_docker_integration.py
 ```
+
+## AI browser agent: add a product to the cart and capture the checkout form
+
+`magento_cart_agent.py` gets a text file with one URL per line (Magento shops, but also Cloudflare-protected
+ones and other platforms) and, for every URL, lets an LLM agent ([Browser-Use](https://github.com/browser-use/browser-use) 1.0.6 + DeepSeek)
+find its own way: classify the page, close the overlays, add a product, verify the cart and open the
+checkout up to the delivery address form, which is then screenshotted. The code never branches on the
+type of the URL; the agent looks at the page.
+
+### Setup
+
+Python 3.11+ and browser-use 1.0.6 are required. Use a separate virtual environment for the agent (the
+other tools of this project also run on older Pythons):
+
+```bash
+python3.12 -m venv .venv-agent && source .venv-agent/bin/activate
+pip install -r requirements.txt
+python -m playwright install chromium        # or skip it and use --channel chrome / msedge
+```
+
+Put the key into `.env` (`cp .env.example .env`, then `DEEPSEEK_API_KEY=...`); the file is ignored by Git.
+
+### Run
+
+```bash
+python agent/magento_cart_agent.py --urls agent/urls.txt --preflight-only   # Cloudflare + platform check, no LLM, no cost
+python agent/magento_cart_agent.py --urls agent/urls.txt                    # the full agent run, every URL
+python agent/magento_cart_agent.py --urls agent/urls.txt --stop-on-success --max-steps 30
+python agent/magento_cart_agent.py --urls agent/urls.txt --channel chrome   # the installed Chrome instead of Playwright's Chromium
+```
+
+Main options (each also exists as `MAGENTO_*` environment variable, see `.env.example`):
+`--urls`, `--llm auto|deepseek|openai|anthropic|google`, `--model`, `--api-key`, `--cdp-port`,
+`--profile-dir`, `--channel chrome|msedge`, `--executable-path`, `--headless`, `--proxy scheme://[user:pass@]host[:port]`,
+`--user-agent`, `--cookies file.json`, `--stealth-js file.js`, `--no-stealth`, `--max-steps`, `--timeout`,
+`--stop-on-success`, `--screenshot-dir`, `--output`, `--env-file`, `--preflight-only`, `--skip-non-magento`, `--debug`.
+Lines without a scheme are normalized (`samenfest.de` -> `https://samenfest.de`); blank lines and `#` comments are ignored.
+
+### What it does
+
+1. **Launcher**: one Playwright persistent context (the temporary profile is removed afterwards unless `--profile-dir`
+   is given) with `--remote-debugging-port` and `--remote-allow-origins=*`, optional proxy, user agent, stealth script
+   and cookies. The script polls `/json/version` until the browser answers.
+2. **CDP bridge**: `Browser(cdp_url=..., keep_alive=True)` hands that port to Browser-Use, so the agent drives the very
+   browser (and cookies/localStorage) that was launched; one browser serves all URLs, one agent per URL.
+3. **Preflight (no LLM)**: the page is opened and checked. Cloudflare markers: title "Just a moment..." / "Attention
+   Required", `#challenge-form` / `#challenge-running`, HTTP 403/429/503 with `server: cloudflare` / `cf-ray`,
+   `cf-mitigated`, `__cf_bm` / `cf_clearance` cookies. A challenge or Cloudflare 403 is recorded as
+   `blocked_cloudflare` (with the markers) and the agent is not started, so no steps are wasted; a harmless
+   `__cf_bm` cookie only sets `cloudflare: true`. The platform (Magento, Shopify, WooCommerce, Shopware, JTL, ...) is
+   detected from the HTML, JS globals and the meta generator. Unreachable sites are recorded as `unreachable`.
+4. **Agent**: the prompt (`build_task`) makes it inspect the page, close overlays ("Alle akzeptieren" preferred), add a
+   product, call `verify_magento_cart` and go to the checkout without filling the form.
+5. **Custom tool `verify_magento_cart`**: Browser-Use 1.0 passes no page to custom tools, so the tool connects to the
+   shared browser over CDP itself and reads `localStorage['mage-cache-storage']` from the open pages of the
+   **current site only** (www./subdomains allowed). Older tabs of earlier URLs hold their own carts and are ignored.
+   It returns `{"in_cart", "summary_count", "items_count", "subtotal", "items"}`; on a non-Magento shop it honestly
+   reports `in_cart: false` with a "platform mismatch" note.
+6. **Ground truth**: after every agent run the script reads the cart itself; the agent's own verdict is not trusted.
+7. **Screenshot**: the script (not the agent) finds the checkout page of the site (`checkout|onepage|kasse|cassa`) and saves
+   `checkout_screenshots/<NN>_<domain>.png`.
+
+### Results
+
+`cart_results.json` (written after every URL) has, per URL: `url`, `platform`, `cloudflare`, `cloudflare_markers`,
+`status`, `agent_success`, `error`, `final_result`, `agent_report`, `cart`, `screenshot`, `duration_s`.
+
+| status | meaning |
+| --- | --- |
+| `success` | the cart was verified by the script and the checkout screenshot was saved |
+| `cart_verified_no_checkout` | the cart is verified, but no checkout page was found for the screenshot |
+| `blocked_cloudflare` | a Cloudflare challenge / CAPTCHA / 403 was seen; the markers are in `error` |
+| `non_magento` | another platform (see `platform`); a missing `mage-cache-storage` is a platform mismatch, not a failed add |
+| `cart_not_verified` | the agent finished, but the cart is empty or unreadable |
+| `unreachable` | the site did not load (DNS, timeout, ...) |
+| `error` | the agent failed or timed out |
+
+### Notes
+
+- DeepSeek is used through the model string `deepseek:deepseek-flash` (override with `--model`), not through
+  `ChatOpenAI(base_url=...)`, because DeepSeek's thinking mode rejects a forced `tool_choice` and Browser-Use's
+  pydantic-ai provider handles that. Screenshots are not sent to DeepSeek (`use_vision=False`).
+- `--preflight-only` and `--skip-non-magento` save tokens: they never start the agent. By default the agent also runs on
+  non-Magento shops, as the task describes, and the script only records the platform.
+- Cloudflare is detected, not bypassed. The script does not try to solve a CAPTCHA.
+- The agent logic of this file was tested with real Chromium over CDP and mock shops, with a fake agent in place of
+  Browser-Use/DeepSeek (see `tests/test_magento_agent.py`); the first real run may need small adjustments to the
+  Browser-Use release (`pip install browser-use==1.0.6`, Python 3.11+).
 
 ## Input format
 

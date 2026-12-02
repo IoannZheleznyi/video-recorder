@@ -1,0 +1,38 @@
+[
+  {
+    "url": "https://rupp-onlineshop.de",
+    "platform": "magento",
+    "cloudflare": false,
+    "cloudflare_markers": [],
+    "status": "success",
+    "agent_success": true,
+    "error": null,
+    "final_result": "REPORT: platform=Magento 2 (Smartwave Porto theme); cloudflare=no; page=homepage; cart=verified; checkout=reached; notes=Homepage landed (Landhandel Rupp Agrar shop); custom cookie banner '#rupp-cc' dismissed via \"Alle akzeptieren\"; added \"Terragold TG 21 Flugsaatm. 25 kg\" (98,75 €) from its product page, verify_magento_cart returned in_cart=true (summary_count 1, source_url /checkout/cart/); cart -> \"ZUR KASSE GEHEN\" -> /checkout/#shipping with guest email + full address form visible and left empty; checkout shows notice \"Entschuldigung, für diese Bestellung liegen zurzeit keine Angebote vor\" under VERSANDMETHODEN (no shipping offers yet).",
+    "agent_report": {
+      "platform": "Magento 2 (Smartwave Porto theme)",
+      "cloudflare": "no",
+      "page": "homepage",
+      "cart": "verified",
+      "checkout": "reached",
+      "notes": "Homepage landed (Landhandel Rupp Agrar shop)",
+      "added \"terragold tg 21 flugsaatm. 25 kg\" (98,75 €) from its product page, verify_magento_cart returned in_cart": "true (summary_count 1, source_url /checkout/cart/)"
+    },
+    "cart": {
+      "found": true,
+      "in_cart": true,
+      "summary_count": 1,
+      "items_count": 1,
+      "subtotal": "98.7500",
+      "items": [
+        {
+          "name": "Terragold TG 21 Flugsaatm. 25 kg",
+          "qty": 1,
+          "price": 98.75
+        }
+      ],
+      "source_url": "https://rupp-onlineshop.de/checkout/#shipping"
+    },
+    "screenshot": "checkout_screenshots/01_rupp-onlineshop.de.png",
+    "duration_s": 109.4
+  }
+]

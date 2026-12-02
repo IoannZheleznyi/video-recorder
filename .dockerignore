@@ -2,6 +2,7 @@
 .gitignore
 .env
 .venv
+.venv-agent
 venv
 __pycache__
 *.pyc
@@ -9,9 +10,10 @@ video
 demo
 uploads
 videos.db*
+checkout_screenshots
+cart_results*.json
 qr-generator
-qscript.py
-capture_video.py
-video_client.py
-input.csv
+recorder
+agent
+tests
 README.md

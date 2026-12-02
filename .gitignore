@@ -1,5 +1,6 @@
 # Virtual environments
 .venv/
+.venv-agent/
 venv/
 
 # Python cache
@@ -14,6 +15,11 @@ video/
 uploads/
 videos.db*
 .env
+
+# AI browser agent output
+checkout_screenshots/
+cart_results*.json
+results*.json
 
 # OS and editor files
 .DS_Store

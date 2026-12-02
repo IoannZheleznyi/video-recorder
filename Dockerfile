@@ -21,10 +21,10 @@ RUN python3 -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
-COPY requirements.txt .
+COPY docker/requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY web_service.py video_service.wsgi apply_zoom.py zoom_worker.py impressum.py enrich_companies.py schema.sql ./
+COPY service/*.py service/video_service.wsgi service/schema.sql ./
 COPY docker/apache/video-service.conf /etc/apache2/sites-available/video-service.conf
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 
