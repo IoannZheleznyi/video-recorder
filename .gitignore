@@ -16,6 +16,12 @@ uploads/
 videos.db*
 .env
 
+# Address-entry recording output, extension and Chrome profile
+address_videos/
+address_results*.json
+extensions/
+.chrome-profile/
+
 # AI browser agent output
 checkout_screenshots/
 cart_results*.json

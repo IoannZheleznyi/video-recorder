@@ -28,6 +28,9 @@ video-recorder/
 │   ├── capture_video.py             reads the CSV, records one video per row, uploads and previews it
 │   ├── qscript.py                   CaptureVideo_Magento(...), cursor effects, F5 zoom capture, sidecar
 │   ├── video_client.py              UploadVideo / GetVideoURL / WaitForProcessedVideo
+│   ├── capture_address_video.py     records the address entry with the QWFV extension (headed, Chrome profile)
+│   ├── address_entry.py             the address scenario + suggestion-list detector
+│   ├── checkout_flow.py             cart -> checkout address form (deterministic Playwright)
 │   └── input.csv                    sample input
 │
 ├── service/                         Web service, workers and tools (run inside Docker)
@@ -58,6 +61,8 @@ video-recorder/
 │   ├── test_impressum.py
 │   ├── test_enrich.py
 │   ├── test_magento_agent.py
+│   ├── test_address_entry.py
+│   ├── test_capture_address.py
 │   └── test_docker_integration.py
 │
 ├── demo/                            sample recordings and agent results
@@ -553,6 +558,97 @@ Lines without a scheme are normalized (`samenfest.de` -> `https://samenfest.de`)
 - The agent logic of this file was tested with real Chromium over CDP and mock shops, with a fake agent in place of
   Browser-Use/DeepSeek (see `tests/test_magento_agent.py`); the first real run may need small adjustments to the
   Browser-Use release (`pip install browser-use==1.0.6`, Python 3.11+).
+
+## Recording the address entry with the QWFV extension
+
+`recorder/capture_address_video.py` walks the `companies` table and, for every company without a video, records a short
+screencast of the postal-address entry on that shop's checkout, with the QWFV address-autofill Chrome extension doing its
+work and the mouse pointer and clicks highlighted.
+
+### One-time setup
+
+```bash
+pip install -r requirements.txt                 # Playwright >= 1.59 (page.screencast)
+python -m playwright install chromium           # the bundled Chromium (Chrome/Edge cannot side-load extensions)
+python recorder/capture_address_video.py --install-only
+```
+
+`--install-only` downloads `qwfv-integration-chrome-extension-1.0.0.zip` and unpacks it into
+`extensions/qwfv-integration-chrome-extension-1.0.0/` (the folder must contain `manifest.json`; unpack the zip by
+hand into that folder if you prefer).
+
+The tool runs on your machine, not in Docker: the extension needs a headed browser. It reaches PostgreSQL through the
+port that `docker-compose.yml` publishes on localhost only. Put this into `.env` (the DeepSeek key is used only when a
+missing address has to be read from the Impressum):
+
+```
+DB_HOST=127.0.0.1
+DB_PORT=5433
+DEEPSEEK_API_KEY=...
+```
+
+Start the stack (`docker compose up -d`; the web service receives the uploads), then run:
+
+```bash
+python recorder/capture_address_video.py --company "ACME GmbH"      # one company
+python recorder/capture_address_video.py --limit 3                  # a batch
+python recorder/capture_address_video.py --stop-on-first            # stop after the first recorded video
+```
+
+Options (each also as `QWFV_*` variable, see `.env.example`): `--company`, `--limit`, `--extension-dir`, `--profile-dir`,
+`--server`, `--video-dir`, `--width/--height`, `--stop-on-first`, `--output`, `--env-file`, `--force` (also companies that
+already have a video), `--no-impressum-fallback`, `--hold-seconds`, `--option-selector`.
+
+### Chrome profile and the extension
+
+Chromium loads an extension only from a persistent profile, so the whole session (cart, checkout, recording) runs in one
+`launch_persistent_context(user_data_dir, headless=False, args=["--disable-extensions-except=...", "--load-extension=..."])`
+of the Chromium bundled with Playwright. `user_data_dir` is the "Chrome profile": by default a temporary directory that is
+removed afterwards (a clean state each run); pass `--profile-dir .chrome-profile` to keep it. After launching, the tool
+looks for the extension's `chrome-extension://<id>` service worker, prints the id and stops with an error if there is none.
+
+### What it does for every company
+
+1. selects companies without a video (`videos` row missing or without `video_url`), in id order;
+2. if `postcode`, `city`, `street` or `house_no` is empty, runs the Impressum extraction of Task 3 and fills only the empty
+   columns (a non-empty column is never overwritten); if the address stays incomplete the row gets status 3
+   (`ADDRESS_INCOMPLETE`) and is skipped;
+3. opens the website, closes the overlays, puts a product into the cart and opens the checkout address form
+   (`recorder/checkout_flow.py`, standard Magento 2 markup, Cloudflare is detected and reported);
+4. starts `page.screencast` exactly when the form is visible (`show_actions(cursor="pointer")` draws the pointer and
+   highlights the clicks);
+5. country = Deutschland (confirmed), real click into the postcode field and the postcode; polls for the city autofill;
+   if the city is empty it is typed letter by letter (500-700 ms after every letter, the suggestion list is checked each time)
+   and selected with a mouse click; the street is typed and selected the same way; the house number is appended after the
+   street separated by a blank (or typed into a separate house-number field);
+6. stops the recording, uploads it (`POST /upload`, so the company now has a video) and updates the database.
+
+The order is never submitted and no other field (email, name, phone) is touched. A recording is uploaded only when the
+whole entry completed, so a failed attempt is retried by the next run.
+
+The suggestion list is rendered by the extension, so its markup is a constant: `Selectors.options` in
+`recorder/address_entry.py` (`[role="option"]`, `[role="listbox"] li`, ...), with a generic fallback that looks for a visible
+element below the input whose text equals the target value. If the extension uses different markup, inspect it once in
+DevTools and pass it with `--option-selector "div.my-list > div"` (or `QWFV_OPTION_SELECTOR`).
+
+### Results
+
+`address_results.json` (written after every company): `company_name`, `status`, `video_path`, `video_url`,
+`address_source` (`db` or `impressum`), `address`, `country`, `city_autofilled`, `city_selected`, `street_suggested`,
+`house_number`, `extension_id`, `error`, `steps`.
+
+| status | meaning |
+| --- | --- |
+| `recorded` | the entry completed, the video is uploaded |
+| `address_incomplete` | the address could not be completed (status 3 in the database) |
+| `no_website` | the web column is empty (status 5) |
+| `blocked_cloudflare` | the shop is protected by a Cloudflare challenge |
+| `checkout_not_reached` | no product / cart / checkout form could be reached |
+| `entry_failed` | the form was reached, but the scenario failed (the local video is kept, nothing is uploaded) |
+| `upload_failed` | the video was recorded, but the upload failed |
+| `error` | any other failure (for example a transient error while reading the Impressum) |
+
+The cart and checkout part is the deterministic Playwright version of Task 4; the Browser-Use agent is not used here.
 
 ## Input format
 
